@@ -101,7 +101,7 @@ class PlaybackService : Service() {
         showNotification(track, false)
 
         val prefs = getSharedPreferences("lite_audio_prefs", Context.MODE_PRIVATE)
-        val defaultSaavn = "https://workers.dev"
+        val defaultSaavn = "https://" + "jiosaavn-api." + "asoumyaranjandora47.workers.dev"
         val saavnBase = prefs.getString("saavn_base", defaultSaavn)?.trim()?.trimEnd('/')
             .takeUnless { it.isNullOrEmpty() } ?: defaultSaavn
         val ytBase = prefs.getString("yt_addon", "")?.trim()?.trimEnd('/') ?: ""
