@@ -335,12 +335,11 @@ class MainActivity : Activity() {
         }
         return out
     }
-
-    private fun runSearch(query: String) {
+        private fun runSearch(query: String) {
         showingSearch = true
         listContainer.removeAllViews()
         listContainer.addView(TextView(this).apply {
-            text = "Searching..."
+            text = "Searching YTM..."
             setPadding(0, 16, 0, 16)
         })
 
@@ -348,39 +347,11 @@ class MainActivity : Activity() {
             val found = mutableListOf<Track>()
             var lastError = ""
             try {
-                val enc = URLEncoder.encode(query, "UTF-8")
-                val raw = httpGet("${saavnBase()}/api/search/songs?query=$enc&limit=10")
-                found.addAll(parseSaavnTracks(raw))
-                if (found.isEmpty()) lastError = "Parsed 0 tracks (len=${raw.length})"
+                val cookie = prefs.getString("ytm_cookie", "") ?: ""
+                found.addAll(YtmHelper.searchYtm(query, cookie))
+                if (found.isEmpty()) lastError = "YTM returned 0 songs"
             } catch (e: Exception) {
                 lastError = "${e.javaClass.simpleName}: ${e.message}"
-            }
-
-            if (found.isEmpty() && ytAddonBase().isNotEmpty()) {
-                try {
-                    val enc = URLEncoder.encode(query, "UTF-8")
-                    val arr = JSONArray(httpGet("${ytAddonBase()}/search?q=$enc"))
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val u = o.optString("audioUrl")
-                        if (u.isNotEmpty()) {
-                            found.add(
-                                Track(
-                                    o.optString("id"),
-                                    o.optString("title"),
-                                    o.optString("artist"),
-                                    o.optString("album"),
-                                    o.optInt("duration", 0),
-                                    o.optString("imageUrl"),
-                                    u,
-                                    "yt"
-                                )
-                            )
-                        }
-                    }
-                } catch (e: Exception) {
-                    lastError += " | YT: ${e.message}"
-                }
             }
 
             main.post {
@@ -397,6 +368,7 @@ class MainActivity : Activity() {
             }
         }
     }
+
 
     private fun renderList() {
         listContainer.removeAllViews()
