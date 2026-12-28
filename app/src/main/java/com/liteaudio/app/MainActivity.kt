@@ -300,3 +300,294 @@ class MainActivity : Activity() {
 
                     val images = item.optJSONArray("image")
                     var imgUrl = ""
+                    if (images != null && images.length() > 0) {
+                        imgUrl = images.optJSONObject(images.length() - 1)?.optString("url").orEmpty()
+                    }
+
+                    val downloads = item.optJSONArray("downloadUrl")
+                    var audioUrl = ""
+                    if (downloads != null) {
+                        for (d in 0 until downloads.length()) {
+                            val obj = downloads.optJSONObject(d) ?: continue
+                            val q = obj.optString("quality")
+                            val u = obj.optString("url")
+                            if (q == "320kbps" && u.isNotEmpty()) {
+                                audioUrl = u
+                                break
+                            }
+                            if (audioUrl.isEmpty() && u.isNotEmpty()) audioUrl = u
+                        }
+                    }
+
+                    if (title.isNotEmpty() && audioUrl.isNotEmpty()) {
+                        found.add(
+                            Track(
+                                id = id,
+                                title = title,
+                                artist = artistNames.joinToString(", "),
+                                album = album,
+                                durationSec = duration,
+                                imageUrl = imgUrl,
+                                audioUrl = audioUrl,
+                                source = "saavn"
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            if (found.isEmpty() && ytAddonBase().isNotEmpty()) {
+                try {
+                    val enc = URLEncoder.encode(query, "UTF-8")
+                    val raw = httpGet("${ytAddonBase()}/search?q=$enc")
+                    val arr = JSONArray(raw)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val u = o.optString("audioUrl")
+                        if (u.isNotEmpty()) {
+                            found.add(
+                                Track(
+                                    id = o.optString("id"),
+                                    title = o.optString("title"),
+                                    artist = o.optString("artist"),
+                                    album = o.optString("album"),
+                                    durationSec = o.optInt("duration", 0),
+                                    imageUrl = o.optString("imageUrl"),
+                                    audioUrl = u,
+                                    source = "yt"
+                                )
+                            )
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            main.post {
+                searchResults.clear()
+                searchResults.addAll(found)
+                renderList()
+            }
+        }
+    }
+
+    private fun renderList() {
+        listContainer.removeAllViews()
+
+        if (showingSearch) {
+            if (searchResults.isEmpty()) {
+                listContainer.addView(TextView(this).apply {
+                    text = "No results found."
+                    setPadding(0, 16, 0, 16)
+                })
+                return
+            }
+            addTrackRows(searchResults)
+            return
+        }
+
+        if (activeTab == "history") {
+            val hist = loadList("history_json")
+            if (hist.isEmpty()) {
+                listContainer.addView(TextView(this).apply {
+                    text = "History khali hai. Upar search karke gaana chalao."
+                    setPadding(0, 16, 0, 16)
+                })
+                return
+            }
+            addTrackRows(hist)
+        } else {
+            val importBtn = Button(this).apply {
+                text = "Import Playlist (Spotify / Apple CSV lines)"
+            }
+            importBtn.setOnClickListener { openImportDialog() }
+            listContainer.addView(importBtn)
+
+            val likes = loadList("likes_json")
+            if (likes.isEmpty()) {
+                listContainer.addView(TextView(this).apply {
+                    text = "Koi liked track nahi hai. Play karte waqt '+' dabao."
+                    setPadding(0, 16, 0, 16)
+                })
+                return
+            }
+            addTrackRows(likes)
+        }
+    }
+
+    private fun addTrackRows(items: List<Track>) {
+        items.forEachIndexed { idx, track ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(8, 18, 8, 18)
+            }
+            row.addView(TextView(this).apply {
+                text = track.title
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            val sub = buildString {
+                append(track.artist)
+                if (track.album.isNotEmpty()) append(" • ${track.album}")
+                append(" [${track.source}]")
+            }
+            row.addView(TextView(this).apply {
+                text = sub
+                textSize = 12f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            row.setOnClickListener {
+                queue.clear()
+                queue.addAll(items)
+                queueIndex = idx
+                playTrack(track)
+            }
+            listContainer.addView(row)
+        }
+    }
+
+    private fun playTrack(track: Track) {
+        currentTrack = track
+        nowTitle.text = track.title
+        nowMeta.text = if (track.album.isNotEmpty()) "${track.artist} • ${track.album}" else track.artist
+        playBtn.text = "..."
+        saveHistory(track)
+
+        if (track.imageUrl.isNotEmpty()) {
+            io.execute {
+                try {
+                    val bmp = URL(track.imageUrl).openStream().use { BitmapFactory.decodeStream(it) }
+                    main.post {
+                        if (currentTrack?.id == track.id && bmp != null) {
+                            coverView.setImageBitmap(bmp)
+                            coverView.visibility = View.VISIBLE
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        } else {
+            coverView.visibility = View.GONE
+        }
+
+        player?.release()
+        player = MediaPlayer().apply {
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .build()
+            )
+            setDataSource(track.audioUrl)
+            setOnPreparedListener {
+                it.start()
+                playBtn.text = "Pause"
+            }
+            setOnCompletionListener { playNext() }
+            setOnErrorListener { _, _, _ ->
+                Toast.makeText(this@MainActivity, "Stream error, next track...", Toast.LENGTH_SHORT).show()
+                playNext()
+                true
+            }
+            prepareAsync()
+        }
+    }
+
+    private fun playNext() {
+        if (queue.isEmpty()) return
+        queueIndex = (queueIndex + 1) % queue.size
+        playTrack(queue[queueIndex])
+    }
+
+    private fun loadList(key: String): MutableList<Track> {
+        val raw = prefs.getString(key, "") ?: ""
+        val out = mutableListOf<Track>()
+        if (raw.isBlank()) return out
+        val arr = JSONArray(raw)
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.add(Track.fromJson(o))
+        }
+        return out
+    }
+
+    private fun saveList(key: String, list: List<Track>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        prefs.edit().putString(key, arr.toString()).apply()
+    }
+
+    private fun saveHistory(track: Track) {
+        val list = loadList("history_json").filterNot { it.id == track.id && it.source == track.source }.toMutableList()
+        list.add(0, track)
+        saveList("history_json", list.take(100))
+    }
+
+    private fun toggleLike(track: Track) {
+        val list = loadList("likes_json")
+        val exists = list.any { it.id == track.id && it.source == track.source }
+        val updated = if (exists) {
+            list.filterNot { it.id == track.id && it.source == track.source }
+        } else {
+            listOf(track) + list
+        }
+        saveList("likes_json", updated)
+        Toast.makeText(this, if (exists) "Removed from Library" else "Saved to Library", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openSettingsDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 24, 32, 8)
+        }
+        val saavnField = EditText(this).apply {
+            hint = "Saavn API Base URL"
+            setText(saavnBase())
+        }
+        val ytField = EditText(this).apply {
+            hint = "YT Fallback Add-on URL (optional)"
+            setText(ytAddonBase())
+        }
+        box.addView(saavnField)
+        box.addView(ytField)
+
+        AlertDialog.Builder(this)
+            .setTitle("Settings")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                prefs.edit()
+                    .putString("saavn_base", saavnField.text.toString().trim())
+                    .putString("yt_addon", ytField.text.toString().trim())
+                    .apply()
+                Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openImportDialog() {
+        val input = EditText(this).apply {
+            hint = "Paste lines: Song - Artist"
+            minLines = 4
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Import Playlist Lines")
+            .setView(input)
+            .setPositiveButton("Search First") { _, _ ->
+                val firstLine = input.text.toString().lines().firstOrNull { it.isNotBlank() }?.trim()
+                if (!firstLine.isNullOrEmpty()) runSearch(firstLine)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    override fun onDestroy() {
+        player?.release()
+        io.shutdownNow()
+        super.onDestroy()
+    }
+}
