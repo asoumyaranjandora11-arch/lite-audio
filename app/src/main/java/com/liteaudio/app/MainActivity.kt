@@ -369,7 +369,6 @@ class MainActivity : Activity() {
         }
     }
 
-
     private fun renderList() {
         listContainer.removeAllViews()
 
@@ -395,8 +394,6 @@ class MainActivity : Activity() {
                 return
             }
             addTrackRows(hist)
-        } else {
-                        addTrackRows(hist)
         } else {
             val ytmRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -432,6 +429,8 @@ class MainActivity : Activity() {
             addTrackRows(likes)
         }
     }
+
+    
 
     private fun addTrackRows(items: List<Track>) {
         items.forEachIndexed { idx, track ->
