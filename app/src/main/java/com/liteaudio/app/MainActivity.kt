@@ -249,7 +249,9 @@ class MainActivity : Activity() {
             }
         }
 
-        nextBtn.setOnClickListener { playNext() }
+                nowTitle.setOnClickListener { openLyricsDialog() }
+        coverView.setOnClickListener { openLyricsDialog() }
+
 
         renderList()
     }
