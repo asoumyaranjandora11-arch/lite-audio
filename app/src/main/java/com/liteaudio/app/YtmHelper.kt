@@ -11,8 +11,10 @@ import kotlin.math.abs
 
 object YtmHelper {
 
-        private val YTM_ORIGIN = "https://" + "music." + "youtube.com"
+    private val YTM_ORIGIN = "https://" + "music." + "youtube.com"
     private val YTM_API = "$YTM_ORIGIN/youtubei/v1"
+    private val YT_PLAYER_API = "https://" + "www." + "https://youtube.com"
+
 
     fun clean(s: String): String =
         Html.fromHtml(s, Html.FROM_HTML_MODE_LEGACY).toString().trim()
@@ -193,23 +195,66 @@ object YtmHelper {
         }
     }
 
-        private fun norm(s: String): String =
+    private fun normStrict(s: String): String =
         clean(s).lowercase()
-            .replace(Regex("\\([^)]*\\)|\\[[^]]*]"), " ")
             .replace(Regex("[^a-z0-9\\s]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
 
     private fun titleMatches(ytmTitle: String, saavnTitle: String): Boolean {
-        val a = norm(ytmTitle)
-        val b = norm(saavnTitle)
-        if (a.isEmpty() || b.isEmpty()) return false
-        if (a == b || a.contains(b) || b.contains(a)) return true
-        val aWords = a.split(" ").filter { it.length >= 2 }.toSet()
-        val bWords = b.split(" ").filter { it.length >= 2 }.toSet()
-        if (aWords.isEmpty() || bWords.isEmpty()) return false
-        val overlap = aWords.intersect(bWords).size
-        return overlap.toDouble() / minOf(aWords.size, bWords.size) >= 0.7
+        val a = normStrict(ytmTitle)
+        val b = normStrict(saavnTitle)
+        return a.isNotEmpty() && a == b
+    }
+
+    private fun fetchDirectYtAudio(videoId: String): String? {
+        return try {
+            val payload = JSONObject()
+                .put(
+                    "context",
+                    JSONObject().put(
+                        "client",
+                        JSONObject()
+                            .put("clientName", "ANDROID")
+                            .put("clientVersion", "19.29.37")
+                            .put("androidSdkVersion", 34)
+                            .put("hl", "en")
+                            .put("gl", "IN")
+                    )
+                )
+                .put("videoId", videoId)
+                .put("contentCheckOk", true)
+                .put("racyCheckOk", true)
+            val c = URL(YT_PLAYER_API).openConnection() as HttpURLConnection
+            c.connectTimeout = 12000
+            c.readTimeout = 12000
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            c.setRequestProperty("User-Agent", "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip")
+            c.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            if (c.responseCode !in 200..299) return null
+            val body = c.inputStream.bufferedReader().use { it.readText() }
+            val formats = JSONObject(body)
+                .optJSONObject("streamingData")
+                ?.optJSONArray("adaptiveFormats") ?: return null
+            var bestUrl = ""
+            var bestBitrate = -1
+            for (i in 0 until formats.length()) {
+                val f = formats.optJSONObject(i) ?: continue
+                val mime = f.optString("mimeType")
+                if (!mime.startsWith("audio/mp4")) continue
+                val u = f.optString("url")
+                val br = f.optInt("bitrate", 0)
+                if (u.isNotEmpty() && br > bestBitrate) {
+                    bestBitrate = br
+                    bestUrl = u
+                }
+            }
+            bestUrl.ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun resolvePlayableUrl(track: Track, saavnBase: String, ytAddonBase: String): Pair<String, String>? {
@@ -226,7 +271,7 @@ object YtmHelper {
                 val sTitle = item.optString("name").ifEmpty { item.optString("title") }
                 if (!titleMatches(track.title, sTitle)) continue
 
-                val dur = item.optInt("duration", 0)
+                val dur = item.optString("duration").toIntOrNull() ?: item.optInt("duration", 0)
                 if (track.durationSec > 0 && dur > 0 && abs(dur - track.durationSec) > 3) continue
 
                 val dls = item.optJSONArray("downloadUrl") ?: continue
@@ -253,6 +298,10 @@ object YtmHelper {
                 if (u.isNotEmpty()) return u to "yt"
             } catch (_: Exception) {
             }
+        }
+
+        if (track.id.isNotEmpty()) {
+            fetchDirectYtAudio(track.id)?.let { return it to "yt" }
         }
         return null
     }
