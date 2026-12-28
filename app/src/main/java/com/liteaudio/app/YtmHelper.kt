@@ -193,18 +193,42 @@ object YtmHelper {
         }
     }
 
+        private fun norm(s: String): String =
+        clean(s).lowercase()
+            .replace(Regex("\\([^)]*\\)|\\[[^]]*]"), " ")
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun titleMatches(ytmTitle: String, saavnTitle: String): Boolean {
+        val a = norm(ytmTitle)
+        val b = norm(saavnTitle)
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b || a.contains(b) || b.contains(a)) return true
+        val aWords = a.split(" ").filter { it.length >= 2 }.toSet()
+        val bWords = b.split(" ").filter { it.length >= 2 }.toSet()
+        if (aWords.isEmpty() || bWords.isEmpty()) return false
+        val overlap = aWords.intersect(bWords).size
+        return overlap.toDouble() / minOf(aWords.size, bWords.size) >= 0.7
+    }
+
     fun resolvePlayableUrl(track: Track, saavnBase: String, ytAddonBase: String): Pair<String, String>? {
         if (track.audioUrl.startsWith("http")) return track.audioUrl to track.source
         try {
             val q = URLEncoder.encode("${track.title} ${track.artist}".trim(), "UTF-8")
-            val raw = getText("$saavnBase/api/search/songs?query=$q&limit=5")
+            val raw = getText("$saavnBase/api/search/songs?query=$q&limit=8")
             val root = JSONObject(raw)
             val arr = root.optJSONObject("data")?.optJSONArray("results")
                 ?: root.optJSONArray("results") ?: JSONArray()
-            var fallbackUrl = ""
+
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
+                val sTitle = item.optString("name").ifEmpty { item.optString("title") }
+                if (!titleMatches(track.title, sTitle)) continue
+
                 val dur = item.optInt("duration", 0)
+                if (track.durationSec > 0 && dur > 0 && abs(dur - track.durationSec) > 3) continue
+
                 val dls = item.optJSONArray("downloadUrl") ?: continue
                 var best = ""
                 for (d in 0 until dls.length()) {
@@ -216,13 +240,8 @@ object YtmHelper {
                     }
                     if (best.isEmpty() && u.isNotEmpty()) best = u
                 }
-                if (best.isEmpty()) continue
-                if (fallbackUrl.isEmpty()) fallbackUrl = best
-                if (track.durationSec == 0 || dur == 0 || abs(dur - track.durationSec) <= 3) {
-                    return best to "saavn"
-                }
+                if (best.isNotEmpty()) return best to "saavn"
             }
-            if (fallbackUrl.isNotEmpty()) return fallbackUrl to "saavn"
         } catch (_: Exception) {
         }
 
