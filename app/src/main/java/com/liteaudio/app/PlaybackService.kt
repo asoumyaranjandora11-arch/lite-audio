@@ -268,6 +268,14 @@ class PlaybackService : Service() {
     companion object {
         const val CHANNEL_ID = "liteaudio_channel"
         const val NOTIF_ID = 101
+               const val ACTION_PLAY_INDEX = "com.liteaudio.PLAY_INDEX"
+        const val ACTION_TOGGLE = "com.liteaudio.TOGGLE"
+        const val ACTION_NEXT = "com.liteaudio.NEXT"
+        const val ACTION_PREV = "com.liteaudio.PREV"
+        const val ACTION_STOP = "com.liteaudio.STOP"
+    }
+}
+ 
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
