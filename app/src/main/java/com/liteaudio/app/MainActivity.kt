@@ -396,6 +396,25 @@ class MainActivity : Activity() {
             }
             addTrackRows(hist)
         } else {
+                        addTrackRows(hist)
+        } else {
+            val ytmRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val loginBtn = Button(this).apply {
+                text = "YTM Login"
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val syncBtn = Button(this).apply {
+                text = "YTM Playlists"
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            loginBtn.setOnClickListener { openYtmLoginDialog() }
+            syncBtn.setOnClickListener { loadYtmPlaylists() }
+            ytmRow.addView(loginBtn)
+            ytmRow.addView(syncBtn)
+            listContainer.addView(ytmRow)
+
             val importBtn = Button(this).apply {
                 text = "Import Playlist (Spotify / Apple CSV lines)"
             }
@@ -689,6 +708,87 @@ class MainActivity : Activity() {
                     renderList()
                 }
                 Toast.makeText(this, "Imported ${matched.size}/${lines.size}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    private fun openYtmLoginDialog() {
+        val origin = "https://" + "music." + "youtube.com"
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val saveBar = Button(this).apply { text = "Save Login & Close" }
+        val web = android.webkit.WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            webViewClient = android.webkit.WebViewClient()
+            loadUrl(origin)
+        }
+        saveBar.setOnClickListener {
+            val cookie = android.webkit.CookieManager.getInstance().getCookie(origin).orEmpty()
+            if (cookie.isNotBlank()) {
+                prefs.edit().putString("ytm_cookie", cookie).apply()
+                Toast.makeText(this, "YTM login saved locally", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Pehle sign in complete karo", Toast.LENGTH_SHORT).show()
+            }
+            dialog.dismiss()
+        }
+        root.addView(saveBar)
+        root.addView(web)
+        dialog.setContentView(root)
+        dialog.show()
+    }
+
+    private fun loadYtmPlaylists() {
+        val cookie = prefs.getString("ytm_cookie", "") ?: ""
+        if (cookie.isBlank()) {
+            Toast.makeText(this, "Pehle YTM Login dabao", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "Loading YTM playlists...", Toast.LENGTH_SHORT).show()
+        io.execute {
+            try {
+                val lists = YtmHelper.fetchPlaylists(cookie)
+                main.post {
+                    if (lists.isEmpty()) {
+                        Toast.makeText(this, "Koi playlist nahi mili", Toast.LENGTH_SHORT).show()
+                        return@post
+                    }
+                    val names = lists.map { it.second }.toTypedArray()
+                    AlertDialog.Builder(this)
+                        .setTitle("YTM Playlists")
+                        .setItems(names) { _, which ->
+                            val (bid, title) = lists[which]
+                            Toast.makeText(this, "Loading $title...", Toast.LENGTH_SHORT).show()
+                            io.execute {
+                                try {
+                                    val tracks = YtmHelper.fetchPlaylistTracks(bid, cookie)
+                                    main.post {
+                                        if (tracks.isEmpty()) {
+                                            Toast.makeText(this, "Playlist khali hai", Toast.LENGTH_SHORT).show()
+                                            return@post
+                                        }
+                                        searchResults.clear()
+                                        searchResults.addAll(tracks)
+                                        showingSearch = true
+                                        renderList()
+                                    }
+                                } catch (e: Exception) {
+                                    main.post {
+                                        Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        }
+                        .setNegativeButton("Close", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                main.post {
+                    Toast.makeText(this, "Playlist error: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
