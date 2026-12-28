@@ -85,7 +85,9 @@ class MainActivity : Activity() {
     private lateinit var playBtn: Button
     private lateinit var likeBtn: Button
 
-    private fun defaultSaavnBase(): String = "https://" + "saavn.sumit.co"
+        private fun defaultSaavnBase(): String =
+        "https://" + "jiosaavn-api." + "asoumyaranjandora47.workers.dev"
+
 
     private fun saavnBase(): String =
         prefs.getString("saavn_base", defaultSaavnBase())?.trim()?.trimEnd('/')
