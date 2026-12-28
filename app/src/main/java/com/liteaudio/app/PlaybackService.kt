@@ -18,13 +18,24 @@ import android.os.PowerManager
 import java.util.concurrent.Executors
 
 object PlayerState {
+    const val LOOP_OFF = 0
+    const val LOOP_ALL = 1
+    const val LOOP_ONE = 2
+
     var queue: MutableList<Track> = mutableListOf()
     var index: Int = -1
     var current: Track? = null
     var isPlaying: Boolean = false
     var isPreparing: Boolean = false
+    var loopMode: Int = LOOP_ALL
     var onStateChanged: (() -> Unit)? = null
     var onTrackStarted: ((Track) -> Unit)? = null
+
+    fun cycleLoopMode(): Int {
+        loopMode = (loopMode + 1) % 3
+        onStateChanged?.invoke()
+        return loopMode
+    }
 }
 
 class PlaybackService : Service() {
@@ -56,8 +67,8 @@ class PlaybackService : Service() {
                 }
             }
             ACTION_TOGGLE -> togglePlayPause()
-            ACTION_NEXT -> stepTrack(1)
-            ACTION_PREV -> stepTrack(-1)
+            ACTION_NEXT -> stepTrack(1, wrap = true)
+            ACTION_PREV -> stepTrack(-1, wrap = true)
             ACTION_STOP -> {
                 requestToken++
                 player?.release()
@@ -72,8 +83,21 @@ class PlaybackService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun markUnavailable(track: Track) {
+        player?.release()
+        player = null
+        val failedTrack = track.copy(source = "Unavailable")
+        PlayerState.current = failedTrack
+        PlayerState.isPreparing = false
+        PlayerState.isPlaying = false
+        PlayerState.onStateChanged?.invoke()
+        showNotification(failedTrack, false)
+    }
+
     private fun startTrack(track: Track) {
         val token = ++requestToken
+        player?.release()
+        player = null
         PlayerState.current = track
         PlayerState.isPlaying = false
         PlayerState.isPreparing = true
@@ -91,8 +115,8 @@ class PlaybackService : Service() {
             val resolved = YtmHelper.resolvePlayableUrl(track, saavnBase, ytBase)
             main.post {
                 if (token != requestToken) return@post
-                if (resolved == null) {
-                    stepTrack(1)
+                if (resolved == null || resolved.first.isBlank()) {
+                    markUnavailable(track)
                     return@post
                 }
                 val (url, usedSource) = resolved
@@ -100,30 +124,60 @@ class PlaybackService : Service() {
                 PlayerState.current = activeTrack
                 PlayerState.onStateChanged?.invoke()
 
-                player?.release()
-                player = MediaPlayer().apply {
-                    setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .build()
-                    )
-                    setDataSource(url)
-                    setOnPreparedListener {
-                        if (token != requestToken) return@setOnPreparedListener
-                        it.start()
-                        PlayerState.isPreparing = false
-                        PlayerState.isPlaying = true
-                        PlayerState.onStateChanged?.invoke()
-                        showNotification(activeTrack, true)
+                try {
+                    player = MediaPlayer().apply {
+                        setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+                        setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .build()
+                        )
+                        setDataSource(url)
+                        setOnPreparedListener {
+                            if (token != requestToken) return@setOnPreparedListener
+                            it.start()
+                            PlayerState.isPreparing = false
+                            PlayerState.isPlaying = true
+                            PlayerState.onStateChanged?.invoke()
+                            showNotification(activeTrack, true)
+                        }
+                        setOnCompletionListener {
+                            if (token != requestToken) return@setOnCompletionListener
+                            onTrackCompleted()
+                        }
+                        setOnErrorListener { _, _, _ ->
+                            if (token == requestToken) {
+                                markUnavailable(activeTrack)
+                            }
+                            true
+                        }
+                        prepareAsync()
                     }
-                    setOnCompletionListener { stepTrack(1) }
-                    setOnErrorListener { _, _, _ ->
-                        stepTrack(1)
-                        true
-                    }
-                    prepareAsync()
+                } catch (_: Exception) {
+                    markUnavailable(activeTrack)
+                }
+            }
+        }
+    }
+
+    private fun onTrackCompleted() {
+        if (PlayerState.queue.isEmpty()) return
+        when (PlayerState.loopMode) {
+            PlayerState.LOOP_ONE -> {
+                val idx = PlayerState.index
+                if (idx in PlayerState.queue.indices) {
+                    startTrack(PlayerState.queue[idx])
+                }
+            }
+            PlayerState.LOOP_ALL -> stepTrack(1, wrap = true)
+            else -> {
+                if (PlayerState.index + 1 < PlayerState.queue.size) {
+                    stepTrack(1, wrap = false)
+                } else {
+                    PlayerState.isPlaying = false
+                    PlayerState.onStateChanged?.invoke()
+                    PlayerState.current?.let { showNotification(it, false) }
                 }
             }
         }
@@ -144,10 +198,12 @@ class PlaybackService : Service() {
         showNotification(t, PlayerState.isPlaying)
     }
 
-    private fun stepTrack(delta: Int) {
+    private fun stepTrack(delta: Int, wrap: Boolean) {
         if (PlayerState.queue.isEmpty()) return
         val size = PlayerState.queue.size
-        PlayerState.index = (PlayerState.index + delta + size) % size
+        val next = PlayerState.index + delta
+        if (!wrap && next !in 0 until size) return
+        PlayerState.index = (next + size) % size
         startTrack(PlayerState.queue[PlayerState.index])
     }
 
@@ -212,6 +268,101 @@ class PlaybackService : Service() {
     companion object {
         const val CHANNEL_ID = "liteaudio_channel"
         const val NOTIF_ID = 101
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+
+        val sub = if (track.album.isNotEmpty()) "${track.artist} • ${track.album}" else track.artist
+        val notif = builder
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(track.title)
+            .setContentText(sub)
+            .setContentIntent(openApp)
+            .setOngoing(playing)
+            .addAction(android.R.drawable.ic_media_previous, "Prev", actionPending(ACTION_PREV, 1))
+            .addAction(
+                if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                if (playing) "Pause" else "Play",
+                actionPending(ACTION_TOGGLE, 2)
+            )
+            .addAction(android.R.drawable.ic_media_next, "Next", actionPending(ACTION_NEXT, 3))
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    override fun onDestroy() {
+        requestToken++
+        player?.release()
+        player = null
+        resolver.shutdownNow()
+        PlayerState.isPlaying = false
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val CHANNEL_ID = "liteaudio_channel"
+        const val NOTIF_ID = 101
+
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+
+        val sub = if (track.album.isNotEmpty()) "${track.artist} • ${track.album}" else track.artist
+        val notif = builder
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(track.title)
+            .setContentText(sub)
+            .setContentIntent(openApp)
+            .setOngoing(playing)
+            .addAction(android.R.drawable.ic_media_previous, "Prev", actionPending(ACTION_PREV, 1))
+            .addAction(
+                if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                if (playing) "Pause" else "Play",
+                actionPending(ACTION_TOGGLE, 2)
+            )
+            .addAction(android.R.drawable.ic_media_next, "Next", actionPending(ACTION_NEXT, 3))
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    override fun onDestroy() {
+        requestToken++
+        player?.release()
+        player = null
+        resolver.shutdownNow()
+        PlayerState.isPlaying = false
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val CHANNEL_ID = "liteaudio_channel"
+        const val NOTIF_ID = 101
         const val ACTION_PLAY_INDEX = "com.liteaudio.PLAY_INDEX"
         const val ACTION_TOGGLE = "com.liteaudio.TOGGLE"
         const val ACTION_NEXT = "com.liteaudio.NEXT"
@@ -219,3 +370,4 @@ class PlaybackService : Service() {
         const val ACTION_STOP = "com.liteaudio.STOP"
     }
 }
+
