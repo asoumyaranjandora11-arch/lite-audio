@@ -560,20 +560,122 @@ class MainActivity : Activity() {
             .show()
     }
 
+        private fun openLyricsDialog() {
+        val track = currentTrack ?: return
+        val textView = TextView(this).apply {
+            text = "Loading lyrics..."
+            textSize = 15f
+            setPadding(32, 24, 32, 24)
+        }
+        val scroll = ScrollView(this).apply { addView(textView) }
+        AlertDialog.Builder(this)
+            .setTitle(track.title)
+            .setView(scroll)
+            .setPositiveButton("Close", null)
+            .show()
+
+        io.execute {
+            val result = try {
+                val q = URLEncoder.encode("${track.title} ${track.artist}", "UTF-8")
+                val lrclibHost = "https://" + "lrclib.net"
+                val raw = httpGet("$lrclibHost/api/search?q=$q")
+                val arr = JSONArray(raw)
+                if (arr.length() == 0) {
+                    "Lyrics nahi mile."
+                } else {
+                    val best = arr.optJSONObject(0)
+                    val synced = best?.optString("syncedLyrics").orEmpty()
+                    val plain = best?.optString("plainLyrics").orEmpty()
+                    synced.ifBlank { plain.ifBlank { "Lyrics nahi mile." } }
+                }
+            } catch (e: Exception) {
+                "Lyrics error: ${e.message}"
+            }
+            main.post { textView.text = result }
+        }
+    }
+
     private fun openImportDialog() {
         val input = EditText(this).apply {
-            hint = "Paste lines: Song - Artist"
-            minLines = 4
+            hint = "Har line par: Song - Artist"
+            minLines = 5
         }
         AlertDialog.Builder(this)
             .setTitle("Import Playlist Lines")
             .setView(input)
-            .setPositiveButton("Search First") { _, _ ->
-                val firstLine = input.text.toString().lines().firstOrNull { it.isNotBlank() }?.trim()
-                if (!firstLine.isNullOrEmpty()) runSearch(firstLine)
+            .setPositiveButton("Import All") { _, _ ->
+                val lines = input.text.toString()
+                    .lines()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (lines.isNotEmpty()) importLinesBatch(lines)
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun importLinesBatch(lines: List<String>) {
+        Toast.makeText(this, "Importing ${lines.size} tracks...", Toast.LENGTH_SHORT).show()
+        io.execute {
+            val matched = mutableListOf<Track>()
+            for (line in lines) {
+                try {
+                    val enc = URLEncoder.encode(line, "UTF-8")
+                    val raw = httpGet("${saavnBase()}/api/search/songs?query=$enc&limit=1")
+                    val root = JSONObject(raw)
+                    val arr = root.optJSONObject("data")?.optJSONArray("results")
+                        ?: root.optJSONArray("results") ?: JSONArray()
+                    val item = arr.optJSONObject(0) ?: continue
+                    val title = cleanHtml(item.optString("name").ifEmpty { item.optString("title") })
+                    val album = cleanHtml(
+                        item.optJSONObject("album")?.optString("name") ?: item.optString("album")
+                    )
+                    val pArr = item.optJSONObject("artists")?.optJSONArray("primary")
+                    val names = mutableListOf<String>()
+                    if (pArr != null) {
+                        for (a in 0 until pArr.length()) {
+                            val n = pArr.optJSONObject(a)?.optString("name").orEmpty()
+                            if (n.isNotEmpty()) names.add(n)
+                        }
+                    }
+                    val artist = if (names.isNotEmpty()) names.joinToString(", ") else item.optString("primaryArtists")
+                    val imgs = item.optJSONArray("image")
+                    val imgUrl = if (imgs != null && imgs.length() > 0) pickMediaUrl(imgs.optJSONObject(imgs.length() - 1)) else ""
+                    val dls = item.optJSONArray("downloadUrl")
+                    var audioUrl = ""
+                    if (dls != null) {
+                        for (d in 0 until dls.length()) {
+                            val o = dls.optJSONObject(d) ?: continue
+                            val u = pickMediaUrl(o)
+                            if (o.optString("quality") == "320kbps" && u.isNotEmpty()) {
+                                audioUrl = u
+                                break
+                            }
+                            if (audioUrl.isEmpty() && u.isNotEmpty()) audioUrl = u
+                        }
+                    }
+                    if (title.isNotEmpty() && audioUrl.isNotEmpty()) {
+                        matched.add(Track(item.optString("id"), title, artist, album, item.optInt("duration", 0), imgUrl, audioUrl, "saavn"))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            main.post {
+                if (matched.isNotEmpty()) {
+                    val existing = loadList("likes_json")
+                    val merged = (matched + existing).distinctBy { "${it.source}:${it.id}" }
+                    saveList("likes_json", merged)
+                    queue.clear()
+                    queue.addAll(matched)
+                    queueIndex = 0
+                    showingSearch = false
+                    activeTab = "library"
+                    updateTabStyle()
+                    renderList()
+                }
+                Toast.makeText(this, "Imported ${matched.size}/${lines.size}", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     override fun onDestroy() {
