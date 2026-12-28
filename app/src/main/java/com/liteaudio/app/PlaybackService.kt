@@ -5,13 +5,17 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import java.util.concurrent.Executors
 
 object PlayerState {
     var queue: MutableList<Track> = mutableListOf()
@@ -26,6 +30,9 @@ object PlayerState {
 class PlaybackService : Service() {
 
     private var player: MediaPlayer? = null
+    private val resolver = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    private var requestToken = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -52,6 +59,7 @@ class PlaybackService : Service() {
             ACTION_NEXT -> stepTrack(1)
             ACTION_PREV -> stepTrack(-1)
             ACTION_STOP -> {
+                requestToken++
                 player?.release()
                 player = null
                 PlayerState.isPlaying = false
@@ -65,6 +73,7 @@ class PlaybackService : Service() {
     }
 
     private fun startTrack(track: Track) {
+        val token = ++requestToken
         PlayerState.current = track
         PlayerState.isPlaying = false
         PlayerState.isPreparing = true
@@ -72,29 +81,51 @@ class PlaybackService : Service() {
         PlayerState.onStateChanged?.invoke()
         showNotification(track, false)
 
-        player?.release()
-        player = MediaPlayer().apply {
-            setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-            setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .build()
-            )
-            setDataSource(track.audioUrl)
-            setOnPreparedListener {
-                it.start()
-                PlayerState.isPreparing = false
-                PlayerState.isPlaying = true
+        val prefs = getSharedPreferences("lite_audio_prefs", Context.MODE_PRIVATE)
+        val defaultSaavn = "https://" + "jiosaavn-api." + "asoumyaranjandora47.workers.dev"
+        val saavnBase = prefs.getString("saavn_base", defaultSaavn)?.trim()?.trimEnd('/')
+            .takeUnless { it.isNullOrEmpty() } ?: defaultSaavn
+        val ytBase = prefs.getString("yt_addon", "")?.trim()?.trimEnd('/') ?: ""
+
+        resolver.execute {
+            val resolved = YtmHelper.resolvePlayableUrl(track, saavnBase, ytBase)
+            main.post {
+                if (token != requestToken) return@post
+                if (resolved == null) {
+                    stepTrack(1)
+                    return@post
+                }
+                val (url, usedSource) = resolved
+                val activeTrack = track.copy(source = usedSource)
+                PlayerState.current = activeTrack
                 PlayerState.onStateChanged?.invoke()
-                showNotification(track, true)
+
+                player?.release()
+                player = MediaPlayer().apply {
+                    setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .build()
+                    )
+                    setDataSource(url)
+                    setOnPreparedListener {
+                        if (token != requestToken) return@setOnPreparedListener
+                        it.start()
+                        PlayerState.isPreparing = false
+                        PlayerState.isPlaying = true
+                        PlayerState.onStateChanged?.invoke()
+                        showNotification(activeTrack, true)
+                    }
+                    setOnCompletionListener { stepTrack(1) }
+                    setOnErrorListener { _, _, _ ->
+                        stepTrack(1)
+                        true
+                    }
+                    prepareAsync()
+                }
             }
-            setOnCompletionListener { stepTrack(1) }
-            setOnErrorListener { _, _, _ ->
-                stepTrack(1)
-                true
-            }
-            prepareAsync()
         }
     }
 
@@ -168,8 +199,10 @@ class PlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        requestToken++
         player?.release()
         player = null
+        resolver.shutdownNow()
         PlayerState.isPlaying = false
         super.onDestroy()
     }
