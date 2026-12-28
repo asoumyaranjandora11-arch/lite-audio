@@ -10,6 +10,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Write valid AndroidManifest.xml
+        run: |
+          python3 -c '
+          ns = "http://" + "schemas." + "android.com" + "/apk/res/android"
+          xml = f"""<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="{ns}">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="LiteAudio"
+                  android:theme="@android:style/Theme.DeviceDefault.DayNight">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          """
+          with open("app/src/main/AndroidManifest.xml", "w", encoding="utf-8") as f:
+              f.write("\n".join(line.lstrip() if line.startswith("          ") else line for line in xml.splitlines()) + "\n")
+          '
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
