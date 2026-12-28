@@ -256,14 +256,25 @@ class MainActivity : Activity() {
         historyTab.setTypeface(null, if (activeTab == "history") Typeface.BOLD else Typeface.NORMAL)
         libraryTab.setTypeface(null, if (activeTab == "library") Typeface.BOLD else Typeface.NORMAL)
     }
-
     private fun httpGet(urlStr: String): String {
         val conn = URL(urlStr).openConnection() as HttpURLConnection
-        conn.connectTimeout = 8000
-        conn.readTimeout = 8000
+        conn.connectTimeout = 12000
+        conn.readTimeout = 12000
         conn.requestMethod = "GET"
-        return conn.inputStream.bufferedReader().use { it.readText() }
+        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) LiteAudio/0.1")
+        conn.setRequestProperty("Accept", "application/json")
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        if (code !in 200..299) throw RuntimeException("HTTP $code: ${body.take(120)}")
+        return body
     }
+
+    private fun pickMediaUrl(o: JSONObject?): String =
+        if (o == null) "" else o.optString("url").ifEmpty { o.optString("link") }
+
+    private fun cleanHtml(s: String): String =
+        android.text.Html.fromHtml(s, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
 
     private fun runSearch(query: String) {
         showingSearch = true
@@ -275,92 +286,66 @@ class MainActivity : Activity() {
 
         io.execute {
             val found = mutableListOf<Track>()
+            var lastError = ""
             try {
                 val enc = URLEncoder.encode(query, "UTF-8")
                 val raw = httpGet("${saavnBase()}/api/search/songs?query=$enc&limit=10")
-                val results = JSONObject(raw)
-                    .optJSONObject("data")
-                    ?.optJSONArray("results") ?: JSONArray()
+                val root = JSONObject(raw)
+                val arr = root.optJSONObject("data")?.optJSONArray("results")
+                    ?: root.optJSONArray("results") ?: JSONArray()
 
-                for (i in 0 until results.length()) {
-                    val item = results.optJSONObject(i) ?: continue
-                    val id = item.optString("id")
-                    val title = item.optString("name")
-                    val album = item.optJSONObject("album")?.optString("name") ?: ""
-                    val duration = item.optInt("duration", 0)
-
-                    val artistsArr = item.optJSONObject("artists")?.optJSONArray("primary")
-                    val artistNames = mutableListOf<String>()
-                    if (artistsArr != null) {
-                        for (a in 0 until artistsArr.length()) {
-                            val n = artistsArr.optJSONObject(a)?.optString("name").orEmpty()
-                            if (n.isNotEmpty()) artistNames.add(n)
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val title = cleanHtml(item.optString("name").ifEmpty { item.optString("title") })
+                    val album = cleanHtml(
+                        item.optJSONObject("album")?.optString("name") ?: item.optString("album")
+                    )
+                    val pArr = item.optJSONObject("artists")?.optJSONArray("primary")
+                    val names = mutableListOf<String>()
+                    if (pArr != null) {
+                        for (a in 0 until pArr.length()) {
+                            val n = pArr.optJSONObject(a)?.optString("name").orEmpty()
+                            if (n.isNotEmpty()) names.add(n)
                         }
                     }
-
-                    val images = item.optJSONArray("image")
-                    var imgUrl = ""
-                    if (images != null && images.length() > 0) {
-                        imgUrl = images.optJSONObject(images.length() - 1)?.optString("url").orEmpty()
-                    }
-
-                    val downloads = item.optJSONArray("downloadUrl")
+                    val artist = if (names.isNotEmpty()) names.joinToString(", ") else item.optString("primaryArtists")
+                    val imgs = item.optJSONArray("image")
+                    val imgUrl = if (imgs != null && imgs.length() > 0) pickMediaUrl(imgs.optJSONObject(imgs.length() - 1)) else ""
+                    val dls = item.optJSONArray("downloadUrl")
                     var audioUrl = ""
-                    if (downloads != null) {
-                        for (d in 0 until downloads.length()) {
-                            val obj = downloads.optJSONObject(d) ?: continue
-                            val q = obj.optString("quality")
-                            val u = obj.optString("url")
-                            if (q == "320kbps" && u.isNotEmpty()) {
+                    if (dls != null) {
+                        for (d in 0 until dls.length()) {
+                            val o = dls.optJSONObject(d) ?: continue
+                            val u = pickMediaUrl(o)
+                            if (o.optString("quality") == "320kbps" && u.isNotEmpty()) {
                                 audioUrl = u
                                 break
                             }
                             if (audioUrl.isEmpty() && u.isNotEmpty()) audioUrl = u
                         }
                     }
-
                     if (title.isNotEmpty() && audioUrl.isNotEmpty()) {
-                        found.add(
-                            Track(
-                                id = id,
-                                title = title,
-                                artist = artistNames.joinToString(", "),
-                                album = album,
-                                durationSec = duration,
-                                imageUrl = imgUrl,
-                                audioUrl = audioUrl,
-                                source = "saavn"
-                            )
-                        )
+                        found.add(Track(item.optString("id"), title, artist, album, item.optInt("duration", 0), imgUrl, audioUrl, "saavn"))
                     }
                 }
-            } catch (_: Exception) {
+                if (found.isEmpty()) lastError = "Parsed 0 tracks (len=${raw.length})"
+            } catch (e: Exception) {
+                lastError = "${e.javaClass.simpleName}: ${e.message}"
             }
 
             if (found.isEmpty() && ytAddonBase().isNotEmpty()) {
                 try {
                     val enc = URLEncoder.encode(query, "UTF-8")
-                    val raw = httpGet("${ytAddonBase()}/search?q=$enc")
-                    val arr = JSONArray(raw)
+                    val arr = JSONArray(httpGet("${ytAddonBase()}/search?q=$enc"))
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
                         val u = o.optString("audioUrl")
                         if (u.isNotEmpty()) {
-                            found.add(
-                                Track(
-                                    id = o.optString("id"),
-                                    title = o.optString("title"),
-                                    artist = o.optString("artist"),
-                                    album = o.optString("album"),
-                                    durationSec = o.optInt("duration", 0),
-                                    imageUrl = o.optString("imageUrl"),
-                                    audioUrl = u,
-                                    source = "yt"
-                                )
-                            )
+                            found.add(Track(o.optString("id"), o.optString("title"), o.optString("artist"), o.optString("album"), o.optInt("duration", 0), o.optString("imageUrl"), u, "yt"))
                         }
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    lastError += " | YT: ${e.message}"
                 }
             }
 
@@ -368,10 +353,16 @@ class MainActivity : Activity() {
                 searchResults.clear()
                 searchResults.addAll(found)
                 renderList()
+                if (found.isEmpty() && lastError.isNotEmpty()) {
+                    listContainer.addView(TextView(this).apply {
+                        text = lastError
+                        textSize = 12f
+                        setPadding(0, 8, 0, 8)
+                    })
+                }
             }
         }
     }
-
     private fun renderList() {
         listContainer.removeAllViews()
 
