@@ -310,55 +310,7 @@ class PlaybackService : Service() {
         super.onDestroy()
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    companion object {
-        const val CHANNEL_ID = "liteaudio_channel"
-        const val NOTIF_ID = 101
-
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-
-        val sub = if (track.album.isNotEmpty()) "${track.artist} • ${track.album}" else track.artist
-        val notif = builder
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(track.title)
-            .setContentText(sub)
-            .setContentIntent(openApp)
-            .setOngoing(playing)
-            .addAction(android.R.drawable.ic_media_previous, "Prev", actionPending(ACTION_PREV, 1))
-            .addAction(
-                if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
-                if (playing) "Pause" else "Play",
-                actionPending(ACTION_TOGGLE, 2)
-            )
-            .addAction(android.R.drawable.ic_media_next, "Next", actionPending(ACTION_NEXT, 3))
-            .build()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else {
-            startForeground(NOTIF_ID, notif)
-        }
-    }
-
-    override fun onDestroy() {
-        requestToken++
-        player?.release()
-        player = null
-        resolver.shutdownNow()
-        PlayerState.isPlaying = false
-        super.onDestroy()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
+        override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
         const val CHANNEL_ID = "liteaudio_channel"
@@ -370,4 +322,3 @@ class PlaybackService : Service() {
         const val ACTION_STOP = "com.liteaudio.STOP"
     }
 }
-
