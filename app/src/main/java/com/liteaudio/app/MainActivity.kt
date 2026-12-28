@@ -2,14 +2,16 @@ package com.liteaudio.app
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
-import android.media.AudioAttributes
-import android.media.MediaPlayer
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Html
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -68,7 +70,6 @@ class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("lite_audio_prefs", Context.MODE_PRIVATE) }
 
-    private var player: MediaPlayer? = null
     private val queue = mutableListOf<Track>()
     private var queueIndex = -1
     private var currentTrack: Track? = null
@@ -85,9 +86,8 @@ class MainActivity : Activity() {
     private lateinit var playBtn: Button
     private lateinit var likeBtn: Button
 
-        private fun defaultSaavnBase(): String =
+    private fun defaultSaavnBase(): String =
         "https://" + "jiosaavn-api." + "asoumyaranjandora47.workers.dev"
-
 
     private fun saavnBase(): String =
         prefs.getString("saavn_base", defaultSaavnBase())?.trim()?.trimEnd('/')
@@ -239,20 +239,32 @@ class MainActivity : Activity() {
         }
 
         playBtn.setOnClickListener {
-            val p = player ?: return@setOnClickListener
-            if (p.isPlaying) {
-                p.pause()
-                playBtn.text = "Play"
-            } else {
-                p.start()
-                playBtn.text = "Pause"
-            }
+            sendServiceAction(PlaybackService.ACTION_TOGGLE)
         }
 
-                nowTitle.setOnClickListener { openLyricsDialog() }
-        coverView.setOnClickListener { openLyricsDialog() }
+        nextBtn.setOnClickListener {
+            sendServiceAction(PlaybackService.ACTION_NEXT)
+        }
 
+        nowTitle.setOnClickListener { openFullPlayer() }
+        coverView.setOnClickListener { openFullPlayer() }
 
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+        }
+
+        PlayerState.onTrackStarted = { t ->
+            main.post {
+                currentTrack = t
+                saveHistory(t)
+                syncNowBar()
+            }
+        }
+        PlayerState.onStateChanged = {
+            main.post { syncNowBar() }
+        }
+
+        syncNowBar()
         renderList()
     }
 
@@ -260,6 +272,7 @@ class MainActivity : Activity() {
         historyTab.setTypeface(null, if (activeTab == "history") Typeface.BOLD else Typeface.NORMAL)
         libraryTab.setTypeface(null, if (activeTab == "library") Typeface.BOLD else Typeface.NORMAL)
     }
+
     private fun httpGet(urlStr: String): String {
         val conn = URL(urlStr).openConnection() as HttpURLConnection
         conn.connectTimeout = 12000
@@ -278,7 +291,50 @@ class MainActivity : Activity() {
         if (o == null) "" else o.optString("url").ifEmpty { o.optString("link") }
 
     private fun cleanHtml(s: String): String =
-        android.text.Html.fromHtml(s, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
+        Html.fromHtml(s, Html.FROM_HTML_MODE_LEGACY).toString()
+
+    private fun parseSaavnTracks(raw: String): List<Track> {
+        val out = mutableListOf<Track>()
+        val root = JSONObject(raw)
+        val arr = root.optJSONObject("data")?.optJSONArray("results")
+            ?: root.optJSONArray("results") ?: JSONArray()
+
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val title = cleanHtml(item.optString("name").ifEmpty { item.optString("title") })
+            val album = cleanHtml(
+                item.optJSONObject("album")?.optString("name") ?: item.optString("album")
+            )
+            val pArr = item.optJSONObject("artists")?.optJSONArray("primary")
+            val names = mutableListOf<String>()
+            if (pArr != null) {
+                for (a in 0 until pArr.length()) {
+                    val n = pArr.optJSONObject(a)?.optString("name").orEmpty()
+                    if (n.isNotEmpty()) names.add(n)
+                }
+            }
+            val artist = if (names.isNotEmpty()) names.joinToString(", ") else item.optString("primaryArtists")
+            val imgs = item.optJSONArray("image")
+            val imgUrl = if (imgs != null && imgs.length() > 0) pickMediaUrl(imgs.optJSONObject(imgs.length() - 1)) else ""
+            val dls = item.optJSONArray("downloadUrl")
+            var audioUrl = ""
+            if (dls != null) {
+                for (d in 0 until dls.length()) {
+                    val o = dls.optJSONObject(d) ?: continue
+                    val u = pickMediaUrl(o)
+                    if (o.optString("quality") == "320kbps" && u.isNotEmpty()) {
+                        audioUrl = u
+                        break
+                    }
+                    if (audioUrl.isEmpty() && u.isNotEmpty()) audioUrl = u
+                }
+            }
+            if (title.isNotEmpty() && audioUrl.isNotEmpty()) {
+                out.add(Track(item.optString("id"), title, artist, album, item.optInt("duration", 0), imgUrl, audioUrl, "saavn"))
+            }
+        }
+        return out
+    }
 
     private fun runSearch(query: String) {
         showingSearch = true
@@ -294,44 +350,7 @@ class MainActivity : Activity() {
             try {
                 val enc = URLEncoder.encode(query, "UTF-8")
                 val raw = httpGet("${saavnBase()}/api/search/songs?query=$enc&limit=10")
-                val root = JSONObject(raw)
-                val arr = root.optJSONObject("data")?.optJSONArray("results")
-                    ?: root.optJSONArray("results") ?: JSONArray()
-
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val title = cleanHtml(item.optString("name").ifEmpty { item.optString("title") })
-                    val album = cleanHtml(
-                        item.optJSONObject("album")?.optString("name") ?: item.optString("album")
-                    )
-                    val pArr = item.optJSONObject("artists")?.optJSONArray("primary")
-                    val names = mutableListOf<String>()
-                    if (pArr != null) {
-                        for (a in 0 until pArr.length()) {
-                            val n = pArr.optJSONObject(a)?.optString("name").orEmpty()
-                            if (n.isNotEmpty()) names.add(n)
-                        }
-                    }
-                    val artist = if (names.isNotEmpty()) names.joinToString(", ") else item.optString("primaryArtists")
-                    val imgs = item.optJSONArray("image")
-                    val imgUrl = if (imgs != null && imgs.length() > 0) pickMediaUrl(imgs.optJSONObject(imgs.length() - 1)) else ""
-                    val dls = item.optJSONArray("downloadUrl")
-                    var audioUrl = ""
-                    if (dls != null) {
-                        for (d in 0 until dls.length()) {
-                            val o = dls.optJSONObject(d) ?: continue
-                            val u = pickMediaUrl(o)
-                            if (o.optString("quality") == "320kbps" && u.isNotEmpty()) {
-                                audioUrl = u
-                                break
-                            }
-                            if (audioUrl.isEmpty() && u.isNotEmpty()) audioUrl = u
-                        }
-                    }
-                    if (title.isNotEmpty() && audioUrl.isNotEmpty()) {
-                        found.add(Track(item.optString("id"), title, artist, album, item.optInt("duration", 0), imgUrl, audioUrl, "saavn"))
-                    }
-                }
+                found.addAll(parseSaavnTracks(raw))
                 if (found.isEmpty()) lastError = "Parsed 0 tracks (len=${raw.length})"
             } catch (e: Exception) {
                 lastError = "${e.javaClass.simpleName}: ${e.message}"
@@ -345,7 +364,18 @@ class MainActivity : Activity() {
                         val o = arr.optJSONObject(i) ?: continue
                         val u = o.optString("audioUrl")
                         if (u.isNotEmpty()) {
-                            found.add(Track(o.optString("id"), o.optString("title"), o.optString("artist"), o.optString("album"), o.optInt("duration", 0), o.optString("imageUrl"), u, "yt"))
+                            found.add(
+                                Track(
+                                    o.optString("id"),
+                                    o.optString("title"),
+                                    o.optString("artist"),
+                                    o.optString("album"),
+                                    o.optInt("duration", 0),
+                                    o.optString("imageUrl"),
+                                    u,
+                                    "yt"
+                                )
+                            )
                         }
                     }
                 } catch (e: Exception) {
@@ -367,6 +397,7 @@ class MainActivity : Activity() {
             }
         }
     }
+
     private fun renderList() {
         listContainer.removeAllViews()
 
@@ -439,25 +470,41 @@ class MainActivity : Activity() {
                 queue.clear()
                 queue.addAll(items)
                 queueIndex = idx
-                playTrack(track)
+                PlayerState.queue = queue.toMutableList()
+                sendServiceAction(PlaybackService.ACTION_PLAY_INDEX, idx)
             }
             listContainer.addView(row)
         }
     }
 
-    private fun playTrack(track: Track) {
-        currentTrack = track
-        nowTitle.text = track.title
-        nowMeta.text = if (track.album.isNotEmpty()) "${track.artist} • ${track.album}" else track.artist
-        playBtn.text = "..."
-        saveHistory(track)
+    private fun sendServiceAction(action: String, index: Int = -1) {
+        val i = Intent(this, PlaybackService::class.java).apply {
+            this.action = action
+            if (index >= 0) putExtra("index", index)
+        }
+        if (Build.VERSION.SDK_INT >= 26 && action == PlaybackService.ACTION_PLAY_INDEX) {
+            startForegroundService(i)
+        } else {
+            startService(i)
+        }
+    }
 
-        if (track.imageUrl.isNotEmpty()) {
+    private fun syncNowBar() {
+        val t = PlayerState.current ?: return
+        currentTrack = t
+        nowTitle.text = t.title
+        nowMeta.text = if (t.album.isNotEmpty()) "${t.artist} • ${t.album}" else t.artist
+        playBtn.text = when {
+            PlayerState.isPreparing -> "..."
+            PlayerState.isPlaying -> "Pause"
+            else -> "Play"
+        }
+        if (t.imageUrl.isNotEmpty()) {
             io.execute {
                 try {
-                    val bmp = URL(track.imageUrl).openStream().use { BitmapFactory.decodeStream(it) }
+                    val bmp = URL(t.imageUrl).openStream().use { BitmapFactory.decodeStream(it) }
                     main.post {
-                        if (currentTrack?.id == track.id && bmp != null) {
+                        if (PlayerState.current?.id == t.id && bmp != null) {
                             coverView.setImageBitmap(bmp)
                             coverView.visibility = View.VISIBLE
                         }
@@ -465,37 +512,96 @@ class MainActivity : Activity() {
                 } catch (_: Exception) {
                 }
             }
-        } else {
-            coverView.visibility = View.GONE
-        }
-
-        player?.release()
-        player = MediaPlayer().apply {
-            setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .build()
-            )
-            setDataSource(track.audioUrl)
-            setOnPreparedListener {
-                it.start()
-                playBtn.text = "Pause"
-            }
-            setOnCompletionListener { playNext() }
-            setOnErrorListener { _, _, _ ->
-                Toast.makeText(this@MainActivity, "Stream error, next track...", Toast.LENGTH_SHORT).show()
-                playNext()
-                true
-            }
-            prepareAsync()
         }
     }
 
-    private fun playNext() {
-        if (queue.isEmpty()) return
-        queueIndex = (queueIndex + 1) % queue.size
-        playTrack(queue[queueIndex])
+    private fun openFullPlayer() {
+        val track = PlayerState.current ?: return
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(40, 56, 40, 40)
+        }
+        val bigCover = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(420, 420)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        val titleTv = TextView(this).apply {
+            text = track.title
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 24, 0, 6)
+        }
+        val metaTv = TextView(this).apply {
+            text = if (track.album.isNotEmpty()) "${track.artist} • ${track.album}" else track.artist
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 20)
+        }
+        val lyricsTv = TextView(this).apply {
+            text = "Loading lyrics..."
+            textSize = 14f
+            setPadding(8, 12, 8, 12)
+        }
+        val lyrScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            addView(lyricsTv)
+        }
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, 16, 0, 0)
+        }
+        val prevB = Button(this).apply { text = "Prev" }
+        val togB = Button(this).apply { text = if (PlayerState.isPlaying) "Pause" else "Play" }
+        val nextB = Button(this).apply { text = "Next" }
+        val closeB = Button(this).apply { text = "Close" }
+
+        prevB.setOnClickListener { sendServiceAction(PlaybackService.ACTION_PREV) }
+        togB.setOnClickListener {
+            sendServiceAction(PlaybackService.ACTION_TOGGLE)
+            togB.text = if (PlayerState.isPlaying) "Play" else "Pause"
+        }
+        nextB.setOnClickListener { sendServiceAction(PlaybackService.ACTION_NEXT) }
+        closeB.setOnClickListener { dialog.dismiss() }
+
+        controls.addView(prevB)
+        controls.addView(togB)
+        controls.addView(nextB)
+        controls.addView(closeB)
+        box.addView(bigCover)
+        box.addView(titleTv)
+        box.addView(metaTv)
+        box.addView(lyrScroll)
+        box.addView(controls)
+        dialog.setContentView(box)
+        dialog.show()
+
+        io.execute {
+            if (track.imageUrl.isNotEmpty()) {
+                try {
+                    val bmp = URL(track.imageUrl).openStream().use { BitmapFactory.decodeStream(it) }
+                    main.post { if (bmp != null) bigCover.setImageBitmap(bmp) }
+                } catch (_: Exception) {
+                }
+            }
+            val lyr = try {
+                val q = URLEncoder.encode("${track.title} ${track.artist}", "UTF-8")
+                val raw = httpGet("https://" + "lrclib.net/api/search?q=$q")
+                val arr = JSONArray(raw)
+                val first = arr.optJSONObject(0)
+                first?.optString("syncedLyrics").orEmpty()
+                    .ifBlank { first?.optString("plainLyrics").orEmpty() }
+                    .ifBlank { "Lyrics nahi mile." }
+            } catch (e: Exception) {
+                "Lyrics error: ${e.message}"
+            }
+            main.post { lyricsTv.text = lyr }
+        }
     }
 
     private fun loadList(key: String): MutableList<Track> {
@@ -517,7 +623,9 @@ class MainActivity : Activity() {
     }
 
     private fun saveHistory(track: Track) {
-        val list = loadList("history_json").filterNot { it.id == track.id && it.source == track.source }.toMutableList()
+        val list = loadList("history_json")
+            .filterNot { it.id == track.id && it.source == track.source }
+            .toMutableList()
         list.add(0, track)
         saveList("history_json", list.take(100))
     }
@@ -564,41 +672,6 @@ class MainActivity : Activity() {
             .show()
     }
 
-        private fun openLyricsDialog() {
-        val track = currentTrack ?: return
-        val textView = TextView(this).apply {
-            text = "Loading lyrics..."
-            textSize = 15f
-            setPadding(32, 24, 32, 24)
-        }
-        val scroll = ScrollView(this).apply { addView(textView) }
-        AlertDialog.Builder(this)
-            .setTitle(track.title)
-            .setView(scroll)
-            .setPositiveButton("Close", null)
-            .show()
-
-        io.execute {
-            val result = try {
-                val q = URLEncoder.encode("${track.title} ${track.artist}", "UTF-8")
-                val lrclibHost = "https://" + "lrclib.net"
-                val raw = httpGet("$lrclibHost/api/search?q=$q")
-                val arr = JSONArray(raw)
-                if (arr.length() == 0) {
-                    "Lyrics nahi mile."
-                } else {
-                    val best = arr.optJSONObject(0)
-                    val synced = best?.optString("syncedLyrics").orEmpty()
-                    val plain = best?.optString("plainLyrics").orEmpty()
-                    synced.ifBlank { plain.ifBlank { "Lyrics nahi mile." } }
-                }
-            } catch (e: Exception) {
-                "Lyrics error: ${e.message}"
-            }
-            main.post { textView.text = result }
-        }
-    }
-
     private fun openImportDialog() {
         val input = EditText(this).apply {
             hint = "Har line par: Song - Artist"
@@ -626,41 +699,7 @@ class MainActivity : Activity() {
                 try {
                     val enc = URLEncoder.encode(line, "UTF-8")
                     val raw = httpGet("${saavnBase()}/api/search/songs?query=$enc&limit=1")
-                    val root = JSONObject(raw)
-                    val arr = root.optJSONObject("data")?.optJSONArray("results")
-                        ?: root.optJSONArray("results") ?: JSONArray()
-                    val item = arr.optJSONObject(0) ?: continue
-                    val title = cleanHtml(item.optString("name").ifEmpty { item.optString("title") })
-                    val album = cleanHtml(
-                        item.optJSONObject("album")?.optString("name") ?: item.optString("album")
-                    )
-                    val pArr = item.optJSONObject("artists")?.optJSONArray("primary")
-                    val names = mutableListOf<String>()
-                    if (pArr != null) {
-                        for (a in 0 until pArr.length()) {
-                            val n = pArr.optJSONObject(a)?.optString("name").orEmpty()
-                            if (n.isNotEmpty()) names.add(n)
-                        }
-                    }
-                    val artist = if (names.isNotEmpty()) names.joinToString(", ") else item.optString("primaryArtists")
-                    val imgs = item.optJSONArray("image")
-                    val imgUrl = if (imgs != null && imgs.length() > 0) pickMediaUrl(imgs.optJSONObject(imgs.length() - 1)) else ""
-                    val dls = item.optJSONArray("downloadUrl")
-                    var audioUrl = ""
-                    if (dls != null) {
-                        for (d in 0 until dls.length()) {
-                            val o = dls.optJSONObject(d) ?: continue
-                            val u = pickMediaUrl(o)
-                            if (o.optString("quality") == "320kbps" && u.isNotEmpty()) {
-                                audioUrl = u
-                                break
-                            }
-                            if (audioUrl.isEmpty() && u.isNotEmpty()) audioUrl = u
-                        }
-                    }
-                    if (title.isNotEmpty() && audioUrl.isNotEmpty()) {
-                        matched.add(Track(item.optString("id"), title, artist, album, item.optInt("duration", 0), imgUrl, audioUrl, "saavn"))
-                    }
+                    parseSaavnTracks(raw).firstOrNull()?.let { matched.add(it) }
                 } catch (_: Exception) {
                 }
             }
@@ -683,7 +722,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        player?.release()
+        PlayerState.onTrackStarted = null
+        PlayerState.onStateChanged = null
         io.shutdownNow()
         super.onDestroy()
     }
